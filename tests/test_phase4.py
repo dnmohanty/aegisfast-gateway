@@ -170,6 +170,8 @@ async def test_429_storm_fails_over_json_and_streaming(
     s_stats = (await s_client.get("/internal/stats")).json()
     assert s_stats["total_requests"] == 2
 
+    await gw_app.state.ledger_writer.drain()
+
     async with gw_app.state.db_pool.acquire() as conn:
         row = await conn.fetchrow(
             """

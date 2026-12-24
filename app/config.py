@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     circuit_cooldown_seconds: float = 15.0
     otel_service_name: str = "aegisfast-gateway"
     otel_exporter_otlp_endpoint: str = ""
+    ledger_batch_max_size: int = 100
+    ledger_flush_interval_ms: int = 50
+    ledger_queue_max_size: int = 10000
 
 
 @lru_cache

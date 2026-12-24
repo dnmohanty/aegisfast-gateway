@@ -3,6 +3,7 @@ import socket
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,7 @@ import uvicorn
 
 from app.config import Settings
 from app.main import create_app
+from app.metering.ledger import LedgerEntry
 from scripts.bootstrap_sandbox import bootstrap_sandbox
 
 
@@ -48,13 +50,13 @@ async def _run_uvicorn(asgi_app: Any, port: int) -> AsyncIterator[str]:
 
 
 @pytest_asyncio.fixture
-async def live_gateway() -> AsyncIterator[httpx.AsyncClient]:
+async def live_gateway() -> AsyncIterator[tuple[httpx.AsyncClient, Any]]:
     gw_port = _find_free_port()
     settings = Settings()
     gw_app = create_app(settings)
     async with _run_uvicorn(gw_app, gw_port) as gw_url:
         async with httpx.AsyncClient(base_url=gw_url, timeout=15.0) as client:
-            yield client
+            yield client, gw_app
 
 
 def test_dockerfile_pins_uv_non_root_and_healthcheck() -> None:
@@ -93,17 +95,20 @@ def test_prod_compose_builds_locally_without_missing_registry_image() -> None:
     assert "./Caddyfile:/etc/caddy/Caddyfile:ro" in content
 
 
-async def test_sandbox_bootstrap_is_idempotent(live_gateway: httpx.AsyncClient) -> None:
+async def test_sandbox_bootstrap_is_idempotent(
+    live_gateway: tuple[httpx.AsyncClient, Any],
+) -> None:
+    client, _ = live_gateway
     admin_key = Settings().admin_master_key
     tenant_name = f"sandbox-{uuid.uuid4().hex[:8]}"
 
     first = await bootstrap_sandbox(
-        client=live_gateway,
+        client=client,
         admin_key=admin_key,
         tenant_name=tenant_name,
     )
     second = await bootstrap_sandbox(
-        client=live_gateway,
+        client=client,
         admin_key=admin_key,
         tenant_name=tenant_name,
     )
@@ -114,8 +119,89 @@ async def test_sandbox_bootstrap_is_idempotent(live_gateway: httpx.AsyncClient) 
     assert first["budget_cap_usd"] == "0.500000"
     assert first["rpm_limit"] == 20
 
-    models_resp = await live_gateway.get(
+    models_resp = await client.get(
         "/v1/models",
         headers={"Authorization": f"Bearer {second['api_key']}"},
     )
     assert models_resp.status_code == 200
+
+
+async def test_ledger_writer_batches_and_coalesces_idempotently(
+    live_gateway: tuple[httpx.AsyncClient, Any],
+) -> None:
+    client, gw_app = live_gateway
+    admin_key = Settings().admin_master_key
+    created = await bootstrap_sandbox(
+        client=client,
+        admin_key=admin_key,
+        tenant_name=f"batch-{uuid.uuid4().hex[:8]}",
+    )
+    tenant_id = uuid.UUID(str(created["tenant_id"]))
+    key_id = uuid.UUID(str(created["id"]))
+    dup_req_id = f"dup-{uuid.uuid4().hex[:8]}"
+
+    entries = [
+        LedgerEntry(
+            request_id=dup_req_id,
+            tenant_id=tenant_id,
+            virtual_key_id=key_id,
+            requested_model="mock-fast",
+            primary_provider="mock",
+            served_provider="mock",
+            served_model="mock-fast",
+            input_tokens=10,
+            output_tokens=20,
+            cost_usd=Decimal("0.001250"),
+            status_code=200,
+            ttft_ms=5.0,
+            duration_ms=10.0,
+        ),
+        LedgerEntry(
+            request_id=dup_req_id,
+            tenant_id=tenant_id,
+            virtual_key_id=key_id,
+            requested_model="mock-fast",
+            primary_provider="mock",
+            served_provider="mock",
+            served_model="mock-fast",
+            input_tokens=10,
+            output_tokens=20,
+            cost_usd=Decimal("0.001250"),
+            status_code=200,
+            ttft_ms=5.0,
+            duration_ms=10.0,
+        ),
+        LedgerEntry(
+            request_id=f"uniq-{uuid.uuid4().hex[:8]}",
+            tenant_id=tenant_id,
+            virtual_key_id=key_id,
+            requested_model="mock-fast",
+            primary_provider="mock",
+            served_provider="mock",
+            served_model="mock-fast",
+            input_tokens=10,
+            output_tokens=30,
+            cost_usd=Decimal("0.002500"),
+            status_code=200,
+            ttft_ms=6.0,
+            duration_ms=12.0,
+        ),
+    ]
+
+    for item in entries:
+        await gw_app.state.ledger_writer.write(item)
+    await gw_app.state.ledger_writer.drain()
+
+    await gw_app.state.ledger_writer.write(entries[0])
+    await gw_app.state.ledger_writer.drain()
+
+    async with gw_app.state.db_pool.acquire() as conn:
+        row_count = await conn.fetchval(
+            "SELECT COUNT(*) FROM usage_ledger WHERE virtual_key_id = $1", key_id
+        )
+        spent_usd = await conn.fetchval(
+            "SELECT spent_usd FROM virtual_keys WHERE id = $1", key_id
+        )
+
+    assert row_count == 2
+    assert Decimal(str(spent_usd)) == Decimal("0.003750")

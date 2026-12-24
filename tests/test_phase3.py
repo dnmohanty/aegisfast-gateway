@@ -129,7 +129,9 @@ async def test_concurrent_two_phase_budget_integrity(
 ) -> None:
     gw_client, _, gw_app = live_stack
     cap_usd = Decimal("0.002000")
-    key_id, api_key = await _issue_key(gw_client, rpm_limit=500, budget_cap_usd=str(cap_usd))
+    key_id, api_key = await _issue_key(
+        gw_client, rpm_limit=500, budget_cap_usd=str(cap_usd)
+    )
     headers = {"Authorization": f"Bearer {api_key}", "X-Mock-TTFT-Ms": "5"}
 
     async def send_one(idx: int) -> httpx.Response:
@@ -151,6 +153,8 @@ async def test_concurrent_two_phase_budget_integrity(
     assert blocked_count > 0
     assert ok_count + blocked_count == 50
 
+    await gw_app.state.ledger_writer.drain()
+
     budget_manager: BudgetManager = gw_app.state.budget_manager
     state = await budget_manager.get_state(key_id)
     assert state.reserved_micros == 0
@@ -158,7 +162,9 @@ async def test_concurrent_two_phase_budget_integrity(
     assert state.spent_micros > 0
 
     async with gw_app.state.db_pool.acquire() as conn:
-        db_spent = await conn.fetchval("SELECT spent_usd FROM virtual_keys WHERE id = $1", key_id)
+        db_spent = await conn.fetchval(
+            "SELECT spent_usd FROM virtual_keys WHERE id = $1", key_id
+        )
         ledger_sum = await conn.fetchval(
             "SELECT COALESCE(SUM(cost_usd), 0) FROM usage_ledger WHERE virtual_key_id = $1",
             key_id,
@@ -279,6 +285,8 @@ async def test_exact_canonical_hash_cache_hit_and_tenant_isolation(
 
     stats = (await mock_client.get("/internal/stats")).json()
     assert stats["total_requests"] == 3
+
+    await gw_app.state.ledger_writer.drain()
 
     async with gw_app.state.db_pool.acquire() as conn:
         hit_count = await conn.fetchval(

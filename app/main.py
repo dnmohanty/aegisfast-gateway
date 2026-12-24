@@ -71,7 +71,13 @@ def create_app(
         app.state.exact_cache = ExactRequestCache(
             app.state.redis, ttl_seconds=cfg.exact_cache_ttl_seconds
         )
-        app.state.ledger_writer = LedgerWriter(app.state.db_pool)
+        app.state.ledger_writer = LedgerWriter(
+            app.state.db_pool,
+            max_batch_size=cfg.ledger_batch_max_size,
+            flush_interval_ms=cfg.ledger_flush_interval_ms,
+            max_queue_size=cfg.ledger_queue_max_size,
+        )
+        app.state.ledger_writer.start()
         app.state.circuit_breaker = RedisCircuitBreaker(
             redis=app.state.redis,
             failure_threshold=cfg.circuit_failure_threshold,
@@ -119,7 +125,7 @@ def create_app(
             with suppress(asyncio.CancelledError):
                 await maintenance_task
             with suppress(Exception):
-                await app.state.ledger_writer.flush_retries()
+                await app.state.ledger_writer.stop()
             if owns_client:
                 await app.state.http_client.aclose()
             await app.state.redis.aclose()
