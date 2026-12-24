@@ -1,5 +1,6 @@
+import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 import httpx
 from fastapi import FastAPI
@@ -7,9 +8,30 @@ from fastapi import FastAPI
 from app.api.admin import router as admin_router
 from app.api.health import router as health_router
 from app.api.v1 import router as v1_router
+from app.cache.exact import ExactRequestCache
 from app.config import Settings, get_settings
 from app.db import apply_migrations, create_db_pool
+from app.metering.ledger import LedgerWriter
+from app.metering.limiter import BudgetManager, RateLimiter
+from app.metering.pricing import PricingService
 from app.redis_client import create_redis_client
+
+
+async def _maintenance_loop(
+    stop_event: asyncio.Event,
+    budget_manager: BudgetManager,
+    ledger_writer: LedgerWriter,
+    interval_seconds: float,
+) -> None:
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
+            break
+        except TimeoutError:
+            with suppress(Exception):
+                await budget_manager.reap_expired_leases()
+            with suppress(Exception):
+                await ledger_writer.flush_retries()
 
 
 def create_app(
@@ -25,6 +47,18 @@ def create_app(
         if cfg.auto_migrate:
             await apply_migrations(app.state.db_pool, cfg.migrations_dir)
         app.state.redis = create_redis_client(cfg.redis_url)
+        app.state.pricing_service = PricingService(
+            app.state.db_pool, ttl_seconds=cfg.pricing_cache_ttl_seconds
+        )
+        app.state.rate_limiter = RateLimiter(app.state.redis)
+        app.state.budget_manager = BudgetManager(
+            app.state.redis, default_lease_ttl_seconds=cfg.budget_lease_ttl_seconds
+        )
+        app.state.exact_cache = ExactRequestCache(
+            app.state.redis, ttl_seconds=cfg.exact_cache_ttl_seconds
+        )
+        app.state.ledger_writer = LedgerWriter(app.state.db_pool)
+
         owns_client = http_client is None
         if http_client is not None:
             app.state.http_client = http_client
@@ -40,9 +74,25 @@ def create_app(
                 pool=5.0,
             )
             app.state.http_client = httpx.AsyncClient(limits=limits, timeout=timeout)
+
+        stop_event = asyncio.Event()
+        maintenance_task = asyncio.create_task(
+            _maintenance_loop(
+                stop_event=stop_event,
+                budget_manager=app.state.budget_manager,
+                ledger_writer=app.state.ledger_writer,
+                interval_seconds=cfg.lease_reaper_interval_seconds,
+            )
+        )
         try:
             yield
         finally:
+            stop_event.set()
+            maintenance_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await maintenance_task
+            with suppress(Exception):
+                await app.state.ledger_writer.flush_retries()
             if owns_client:
                 await app.state.http_client.aclose()
             await app.state.redis.aclose()

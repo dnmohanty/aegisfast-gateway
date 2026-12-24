@@ -26,6 +26,12 @@ class Settings(BaseSettings):
     cleanup_shield_seconds: float = 2.0
     httpx_max_connections: int = 200
     httpx_max_keepalive_connections: int = 50
+    default_max_output_tokens: int = 512
+    max_reservation_output_tokens: int = 4096
+    budget_lease_ttl_seconds: int = 120
+    lease_reaper_interval_seconds: float = 5.0
+    exact_cache_ttl_seconds: int = 300
+    pricing_cache_ttl_seconds: int = 60
 
 
 @lru_cache
