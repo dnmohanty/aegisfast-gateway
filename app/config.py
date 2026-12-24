@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     circuit_failure_threshold: int = 5
     circuit_window_seconds: int = 30
     circuit_cooldown_seconds: float = 15.0
+    otel_service_name: str = "aegisfast-gateway"
+    otel_exporter_otlp_endpoint: str = ""
 
 
 @lru_cache

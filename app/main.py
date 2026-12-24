@@ -4,9 +4,11 @@ from contextlib import asynccontextmanager, suppress
 
 import httpx
 from fastapi import FastAPI
+from opentelemetry.sdk.trace.export import SpanExporter
 
 from app.api.admin import router as admin_router
 from app.api.health import router as health_router
+from app.api.metrics import router as metrics_router
 from app.api.v1 import router as v1_router
 from app.cache.exact import ExactRequestCache
 from app.config import Settings, get_settings
@@ -17,6 +19,8 @@ from app.metering.pricing import PricingService
 from app.redis_client import create_redis_client
 from app.routing.circuit_breaker import RedisCircuitBreaker
 from app.routing.executor import FailoverExecutor
+from app.telemetry.metrics import GatewayMetrics
+from app.telemetry.otel import create_tracer_provider
 
 
 async def _maintenance_loop(
@@ -39,12 +43,20 @@ async def _maintenance_loop(
 def create_app(
     settings: Settings | None = None,
     http_client: httpx.AsyncClient | None = None,
+    span_exporter: SpanExporter | None = None,
 ) -> FastAPI:
     cfg = settings or get_settings()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.settings = cfg
+        app.state.metrics = GatewayMetrics()
+        app.state.tracer_provider = create_tracer_provider(
+            service_name=cfg.otel_service_name,
+            otlp_endpoint=cfg.otel_exporter_otlp_endpoint,
+            span_exporter=span_exporter,
+        )
+        app.state.tracer = app.state.tracer_provider.get_tracer("aegisfast-gateway")
         app.state.db_pool = await create_db_pool(cfg.database_url)
         if cfg.auto_migrate:
             await apply_migrations(app.state.db_pool, cfg.migrations_dir)
@@ -87,6 +99,7 @@ def create_app(
             http_client=app.state.http_client,
             circuit_breaker=app.state.circuit_breaker,
             settings=cfg,
+            metrics=app.state.metrics,
         )
 
         stop_event = asyncio.Event()
@@ -111,9 +124,11 @@ def create_app(
                 await app.state.http_client.aclose()
             await app.state.redis.aclose()
             await app.state.db_pool.close()
+            app.state.tracer_provider.shutdown()
 
     application = FastAPI(title="AegisFast LLM Gateway", version="0.1.0", lifespan=lifespan)
     application.include_router(health_router)
+    application.include_router(metrics_router)
     application.include_router(admin_router)
     application.include_router(v1_router)
     return application

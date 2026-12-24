@@ -15,6 +15,7 @@ from app.streaming.proxy import (
     UpstreamStreamError,
     open_upstream_stream,
 )
+from app.telemetry.metrics import GatewayMetrics
 
 RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
 
@@ -99,10 +100,16 @@ class FailoverExecutor:
         http_client: httpx.AsyncClient,
         circuit_breaker: RedisCircuitBreaker,
         settings: Settings,
+        metrics: GatewayMetrics | None = None,
     ) -> None:
         self._http_client = http_client
         self._cb = circuit_breaker
         self._settings = settings
+        self._metrics = metrics
+
+    def _set_cb_metric(self, target: ProviderTarget, state: str) -> None:
+        if self._metrics is not None:
+            self._metrics.set_circuit_state(target.provider, target.model, state)
 
     async def execute_stream(
         self,
@@ -127,6 +134,7 @@ class FailoverExecutor:
         for candidate in chain:
             target = candidate.target
             decision = await self._cb.allow_request(target.provider, target.model)
+            self._set_cb_metric(target, decision.state)
             if not decision.allowed:
                 failover_reasons.append(f"{target.provider}:circuit_open")
                 last_target = target
@@ -155,7 +163,8 @@ class FailoverExecutor:
                         body=body,
                         shield_seconds=shield_seconds,
                     )
-                    await self._cb.record_success(target.provider, target.model)
+                    next_state = await self._cb.record_success(target.provider, target.model)
+                    self._set_cb_metric(target, next_state)
                     reason = ";".join(failover_reasons) if failover_reasons else None
                     return StreamRouteResult(
                         prepared=prepared,
@@ -182,7 +191,8 @@ class FailoverExecutor:
                             failover_reason=";".join(failover_reasons) or None,
                         ) from exc
 
-                    await self._cb.record_failure(target.provider, target.model)
+                    next_state = await self._cb.record_failure(target.provider, target.model)
+                    self._set_cb_metric(target, next_state)
                     retry_after_s = _parse_retry_after_seconds(exc.headers)
                     remaining = deadline - time.monotonic()
                     if attempt_idx + 1 < max_attempts:
@@ -203,7 +213,8 @@ class FailoverExecutor:
                     last_body = None
                     last_headers = {}
                     last_message = str(exc)
-                    await self._cb.record_failure(target.provider, target.model)
+                    next_state = await self._cb.record_failure(target.provider, target.model)
+                    self._set_cb_metric(target, next_state)
                     remaining = deadline - time.monotonic()
                     if attempt_idx + 1 < max_attempts:
                         wait_s = _compute_backoff_seconds(
@@ -219,15 +230,13 @@ class FailoverExecutor:
                     failover_reasons.append(f"{target.provider}:upstream_error")
                     break
 
-        final_reason = (
-            "all_circuits_open" if all_skipped_by_cb else (";".join(failover_reasons) or None)
-        )
+        joined_reasons = ";".join(failover_reasons) or None
+        final_reason = "all_circuits_open" if all_skipped_by_cb else joined_reasons
+        err_msg = "All upstream provider circuits are open" if all_skipped_by_cb else last_message
         raise RouteExecutionError(
             status_code=503 if all_skipped_by_cb else last_status,
             body=None if all_skipped_by_cb else last_body,
-            message="All upstream provider circuits are open"
-            if all_skipped_by_cb
-            else last_message,
+            message=err_msg,
             headers={} if all_skipped_by_cb else last_headers,
             primary_provider=primary_provider,
             last_target=last_target,
@@ -257,6 +266,7 @@ class FailoverExecutor:
         for candidate in chain:
             target = candidate.target
             decision = await self._cb.allow_request(target.provider, target.model)
+            self._set_cb_metric(target, decision.state)
             if not decision.allowed:
                 failover_reasons.append(f"{target.provider}:circuit_open")
                 last_target = target
@@ -285,7 +295,8 @@ class FailoverExecutor:
                     last_body = None
                     last_headers = {}
                     last_message = f"Upstream request failed: {exc}"
-                    await self._cb.record_failure(target.provider, target.model)
+                    next_state = await self._cb.record_failure(target.provider, target.model)
+                    self._set_cb_metric(target, next_state)
                     remaining = deadline - time.monotonic()
                     if attempt_idx + 1 < max_attempts:
                         wait_s = _compute_backoff_seconds(
@@ -303,7 +314,8 @@ class FailoverExecutor:
 
                 duration_ms = (time.perf_counter() - start_ts) * 1000.0
                 if resp.status_code < 400:
-                    await self._cb.record_success(target.provider, target.model)
+                    next_state = await self._cb.record_success(target.provider, target.model)
+                    self._set_cb_metric(target, next_state)
                     reason = ";".join(failover_reasons) if failover_reasons else None
                     return JsonRouteResult(
                         response=resp,
@@ -332,7 +344,8 @@ class FailoverExecutor:
                         failover_reason=";".join(failover_reasons) or None,
                     )
 
-                await self._cb.record_failure(target.provider, target.model)
+                next_state = await self._cb.record_failure(target.provider, target.model)
+                self._set_cb_metric(target, next_state)
                 retry_after_s = _parse_retry_after_seconds(resp_headers)
                 remaining = deadline - time.monotonic()
                 if attempt_idx + 1 < max_attempts:
@@ -349,15 +362,13 @@ class FailoverExecutor:
                 failover_reasons.append(f"{target.provider}:http_{resp.status_code}")
                 break
 
-        final_reason = (
-            "all_circuits_open" if all_skipped_by_cb else (";".join(failover_reasons) or None)
-        )
+        joined_reasons = ";".join(failover_reasons) or None
+        final_reason = "all_circuits_open" if all_skipped_by_cb else joined_reasons
+        err_msg = "All upstream provider circuits are open" if all_skipped_by_cb else last_message
         raise RouteExecutionError(
             status_code=503 if all_skipped_by_cb else last_status,
             body=None if all_skipped_by_cb else last_body,
-            message="All upstream provider circuits are open"
-            if all_skipped_by_cb
-            else last_message,
+            message=err_msg,
             headers={} if all_skipped_by_cb else last_headers,
             primary_provider=primary_provider,
             last_target=last_target,

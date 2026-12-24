@@ -6,6 +6,10 @@ dependencies = [
     "asyncpg>=0.32.0",
     "fastapi>=0.168.4",
     "httpx>=0.29.0",
+    "opentelemetry-api>=1.46.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.0",
+    "opentelemetry-sdk>=1.46.0",
+    "prometheus-client>=0.27.0",
     "pydantic-settings>=2.16.3",
     "redis>=8.2.1",
     "uvicorn[standard]>=0.58.0",
@@ -32,7 +36,16 @@ strict = true
 warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
-module = ["asyncpg", "asyncpg.*", "redis", "redis.*"]
+module = [
+    "asyncpg",
+    "asyncpg.*",
+    "opentelemetry",
+    "opentelemetry.*",
+    "prometheus_client",
+    "prometheus_client.*",
+    "redis",
+    "redis.*",
+]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

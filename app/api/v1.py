@@ -6,6 +6,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
+from opentelemetry.trace import Tracer
 
 from app.auth.service import authenticate_virtual_key, enforce_model_access
 from app.cache.exact import ExactRequestCache, build_cache_key, is_cacheable_request
@@ -23,6 +24,8 @@ from app.routing.adapters import list_catalog_models, resolve_route_chain
 from app.routing.executor import FailoverExecutor, RouteExecutionError
 from app.schemas.chat import ChatCompletionRequest, VirtualKeyContext
 from app.streaming.proxy import StreamMetrics, build_sse_response
+from app.telemetry.metrics import GatewayMetrics
+from app.telemetry.otel import finish_genai_span, start_genai_span
 
 router = APIRouter(prefix="/v1", tags=["openai"])
 
@@ -92,15 +95,53 @@ async def chat_completions(
     request: Request,
     key_ctx: Annotated[VirtualKeyContext, Depends(authenticate_virtual_key)],
 ) -> Response:
+    req_start = time.perf_counter()
     enforce_model_access(key_ctx, payload.model)
     settings = request.app.state.settings
     chain = resolve_route_chain(payload.model, settings)
     primary_target = chain[0].target
     request_id = request.headers.get("X-Request-Id") or f"req_{uuid.uuid4().hex}"
+    gw_metrics: GatewayMetrics = request.app.state.metrics
+    tracer: Tracer = request.app.state.tracer
+
+    span = start_genai_span(
+        tracer=tracer,
+        request_model=payload.model,
+        primary_provider=primary_target.provider,
+        key_prefix=key_ctx.key_prefix,
+        stream=payload.stream,
+    )
 
     rate_limiter: RateLimiter = request.app.state.rate_limiter
     rpm_res = await rate_limiter.check_rpm(key_ctx.id, key_ctx.rpm_limit, request_id)
     if not rpm_res.allowed:
+        elapsed_s = time.perf_counter() - req_start
+        finish_genai_span(
+            span=span,
+            served_provider=primary_target.provider,
+            served_model=primary_target.model,
+            input_tokens=0,
+            output_tokens=0,
+            cache_hit=False,
+            aborted_early=False,
+            attempts=0,
+            error_type="rpm_limit_exceeded",
+        )
+        gw_metrics.record_completion(
+            provider=primary_target.provider,
+            request_model=payload.model,
+            served_model=primary_target.model,
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            cache_status="BYPASS",
+            mode="stream" if payload.stream else "json",
+            key_prefix=key_ctx.key_prefix,
+            input_tokens=0,
+            output_tokens=0,
+            cost_usd=0.0,
+            duration_seconds=elapsed_s,
+            overhead_seconds=elapsed_s,
+            error_type="rpm_limit_exceeded",
+        )
         return JSONResponse(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             headers={
@@ -127,10 +168,10 @@ async def chat_completions(
     cache_key = build_cache_key(key_ctx.tenant_id, payload) if cacheable else ""
 
     if cacheable:
-        hit_start = time.perf_counter()
         cached_body = await exact_cache.get(cache_key)
         if cached_body is not None:
-            hit_ms = (time.perf_counter() - hit_start) * 1000.0
+            hit_s = time.perf_counter() - req_start
+            hit_ms = hit_s * 1000.0
             await ledger_writer.write(
                 LedgerEntry(
                     request_id=request_id,
@@ -149,6 +190,32 @@ async def chat_completions(
                     attempts=1,
                     cache_hit=True,
                 )
+            )
+            finish_genai_span(
+                span=span,
+                served_provider=primary_target.provider,
+                served_model=primary_target.model,
+                input_tokens=0,
+                output_tokens=0,
+                cache_hit=True,
+                aborted_early=False,
+                attempts=1,
+                ttft_ms=hit_ms,
+            )
+            gw_metrics.record_completion(
+                provider=primary_target.provider,
+                request_model=payload.model,
+                served_model=primary_target.model,
+                status_code=status.HTTP_200_OK,
+                cache_status="HIT",
+                mode="cache",
+                key_prefix=key_ctx.key_prefix,
+                input_tokens=0,
+                output_tokens=0,
+                cost_usd=0.0,
+                duration_seconds=hit_s,
+                overhead_seconds=hit_s,
+                ttft_seconds=hit_s,
             )
             return JSONResponse(
                 status_code=status.HTTP_200_OK,
@@ -193,7 +260,37 @@ async def chat_completions(
         cap_micros=cap_micros,
         initial_spent_micros=initial_spent_micros,
     )
+    gw_metrics.set_reserved_usd(
+        key_ctx.key_prefix, float(micros_to_usd(reservation.reserved_micros))
+    )
     if not reservation.allowed:
+        elapsed_s = time.perf_counter() - req_start
+        finish_genai_span(
+            span=span,
+            served_provider=primary_target.provider,
+            served_model=primary_target.model,
+            input_tokens=0,
+            output_tokens=0,
+            cache_hit=False,
+            aborted_early=False,
+            attempts=0,
+            error_type="budget_cap_exceeded",
+        )
+        gw_metrics.record_completion(
+            provider=primary_target.provider,
+            request_model=payload.model,
+            served_model=primary_target.model,
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            cache_status="BYPASS",
+            mode="stream" if payload.stream else "json",
+            key_prefix=key_ctx.key_prefix,
+            input_tokens=0,
+            output_tokens=0,
+            cost_usd=0.0,
+            duration_seconds=elapsed_s,
+            overhead_seconds=elapsed_s,
+            error_type="budget_cap_exceeded",
+        )
         return JSONResponse(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
             headers={
@@ -218,6 +315,7 @@ async def chat_completions(
     executor: FailoverExecutor = request.app.state.failover_executor
     shield_seconds = float(settings.cleanup_shield_seconds)
     cache_status = "MISS" if cacheable else "BYPASS"
+    pre_upstream_s = time.perf_counter() - req_start
 
     if payload.stream:
         try:
@@ -227,7 +325,39 @@ async def chat_completions(
                 passthrough_headers=passthrough_headers,
             )
         except RouteExecutionError as exc:
-            await budget_manager.reconcile(key_ctx.id, request_id, actual_micros=0)
+            rec = await budget_manager.reconcile(key_ctx.id, request_id, actual_micros=0)
+            gw_metrics.set_reserved_usd(
+                key_ctx.key_prefix, float(micros_to_usd(rec.reserved_micros))
+            )
+            elapsed_s = time.perf_counter() - req_start
+            err_type = f"http_{exc.status_code}"
+            finish_genai_span(
+                span=span,
+                served_provider=exc.last_target.provider,
+                served_model=exc.last_target.model,
+                input_tokens=0,
+                output_tokens=0,
+                cache_hit=False,
+                aborted_early=False,
+                attempts=exc.attempts,
+                failover_reason=exc.failover_reason,
+                error_type=err_type,
+            )
+            gw_metrics.record_completion(
+                provider=exc.last_target.provider,
+                request_model=payload.model,
+                served_model=exc.last_target.model,
+                status_code=exc.status_code,
+                cache_status=cache_status,
+                mode="stream",
+                key_prefix=key_ctx.key_prefix,
+                input_tokens=0,
+                output_tokens=0,
+                cost_usd=0.0,
+                duration_seconds=elapsed_s,
+                overhead_seconds=pre_upstream_s,
+                error_type=err_type,
+            )
             return _route_error_response(
                 exc=exc,
                 request_id=request_id,
@@ -238,12 +368,25 @@ async def chat_completions(
 
         served_target = stream_res.served_target
         served_pricing = pricing_by_target[(served_target.provider, served_target.model)]
+        if stream_res.failover_reason:
+            gw_metrics.record_failover(
+                primary_provider=stream_res.primary_provider,
+                served_provider=served_target.provider,
+                reason=stream_res.failover_reason,
+            )
 
         async def _record_stream(metrics: StreamMetrics) -> None:
+            post_start = time.perf_counter()
             final_in = metrics.input_tokens if metrics.input_tokens > 0 else estimated_in
             final_out = metrics.output_tokens
             actual_micros = compute_cost_micros(final_in, final_out, served_pricing, round_up=True)
-            await budget_manager.reconcile(key_ctx.id, request_id, actual_micros=actual_micros)
+            actual_usd = micros_to_usd(actual_micros)
+            rec = await budget_manager.reconcile(
+                key_ctx.id, request_id, actual_micros=actual_micros
+            )
+            gw_metrics.set_reserved_usd(
+                key_ctx.key_prefix, float(micros_to_usd(rec.reserved_micros))
+            )
             await ledger_writer.write(
                 LedgerEntry(
                     request_id=request_id,
@@ -255,7 +398,7 @@ async def chat_completions(
                     served_model=served_target.model,
                     input_tokens=final_in,
                     output_tokens=final_out,
-                    cost_usd=micros_to_usd(actual_micros),
+                    cost_usd=actual_usd,
                     status_code=metrics.status_code,
                     ttft_ms=metrics.ttft_ms,
                     duration_ms=metrics.duration_ms,
@@ -263,6 +406,43 @@ async def chat_completions(
                     failover_reason=stream_res.failover_reason,
                     aborted_early=metrics.aborted_early,
                 )
+            )
+            post_s = time.perf_counter() - post_start
+            if metrics.aborted_early:
+                saved = max(0, requested_out - final_out)
+                gw_metrics.record_abort_savings(
+                    served_target.provider, served_target.model, saved
+                )
+            err_type = "mid_stream_error" if metrics.mid_stream_error else None
+            finish_genai_span(
+                span=span,
+                served_provider=served_target.provider,
+                served_model=served_target.model,
+                input_tokens=final_in,
+                output_tokens=final_out,
+                cache_hit=False,
+                aborted_early=metrics.aborted_early,
+                attempts=stream_res.attempts,
+                ttft_ms=metrics.ttft_ms,
+                failover_reason=stream_res.failover_reason,
+                error_type=err_type,
+            )
+            gw_metrics.record_completion(
+                provider=served_target.provider,
+                request_model=payload.model,
+                served_model=served_target.model,
+                status_code=metrics.status_code,
+                cache_status=cache_status,
+                mode="stream",
+                key_prefix=key_ctx.key_prefix,
+                input_tokens=final_in,
+                output_tokens=final_out,
+                cost_usd=float(actual_usd),
+                duration_seconds=metrics.duration_ms / 1000.0,
+                overhead_seconds=pre_upstream_s + post_s,
+                ttft_seconds=metrics.ttft_ms / 1000.0,
+                aborted_early=metrics.aborted_early,
+                error_type=err_type or "",
             )
 
         sse_response: StreamingResponse = build_sse_response(
@@ -290,7 +470,37 @@ async def chat_completions(
             passthrough_headers=passthrough_headers,
         )
     except RouteExecutionError as exc:
-        await budget_manager.reconcile(key_ctx.id, request_id, actual_micros=0)
+        rec = await budget_manager.reconcile(key_ctx.id, request_id, actual_micros=0)
+        gw_metrics.set_reserved_usd(key_ctx.key_prefix, float(micros_to_usd(rec.reserved_micros)))
+        elapsed_s = time.perf_counter() - req_start
+        err_type = f"http_{exc.status_code}"
+        finish_genai_span(
+            span=span,
+            served_provider=exc.last_target.provider,
+            served_model=exc.last_target.model,
+            input_tokens=0,
+            output_tokens=0,
+            cache_hit=False,
+            aborted_early=False,
+            attempts=exc.attempts,
+            failover_reason=exc.failover_reason,
+            error_type=err_type,
+        )
+        gw_metrics.record_completion(
+            provider=exc.last_target.provider,
+            request_model=payload.model,
+            served_model=exc.last_target.model,
+            status_code=exc.status_code,
+            cache_status=cache_status,
+            mode="json",
+            key_prefix=key_ctx.key_prefix,
+            input_tokens=0,
+            output_tokens=0,
+            cost_usd=0.0,
+            duration_seconds=elapsed_s,
+            overhead_seconds=pre_upstream_s,
+            error_type=err_type,
+        )
         return _route_error_response(
             exc=exc,
             request_id=request_id,
@@ -299,8 +509,16 @@ async def chat_completions(
             remaining_rpm=remaining_rpm,
         )
 
+    post_start = time.perf_counter()
     served_target = json_res.served_target
     served_pricing = pricing_by_target[(served_target.provider, served_target.model)]
+    if json_res.failover_reason:
+        gw_metrics.record_failover(
+            primary_provider=json_res.primary_provider,
+            served_provider=served_target.provider,
+            reason=json_res.failover_reason,
+        )
+
     body = json_res.response.json()
     usage = body.get("usage") if isinstance(body, dict) else None
     in_tokens = int(usage.get("prompt_tokens", 0)) if isinstance(usage, dict) else estimated_in
@@ -308,7 +526,8 @@ async def chat_completions(
     actual_micros = compute_cost_micros(in_tokens, out_tokens, served_pricing, round_up=True)
     actual_usd = micros_to_usd(actual_micros)
 
-    await budget_manager.reconcile(key_ctx.id, request_id, actual_micros=actual_micros)
+    rec = await budget_manager.reconcile(key_ctx.id, request_id, actual_micros=actual_micros)
+    gw_metrics.set_reserved_usd(key_ctx.key_prefix, float(micros_to_usd(rec.reserved_micros)))
     if cacheable and isinstance(body, dict):
         await exact_cache.set(cache_key, body)
 
@@ -330,6 +549,36 @@ async def chat_completions(
             attempts=json_res.attempts,
             failover_reason=json_res.failover_reason,
         )
+    )
+
+    post_s = time.perf_counter() - post_start
+    total_s = time.perf_counter() - req_start
+    finish_genai_span(
+        span=span,
+        served_provider=served_target.provider,
+        served_model=served_target.model,
+        input_tokens=in_tokens,
+        output_tokens=out_tokens,
+        cache_hit=False,
+        aborted_early=False,
+        attempts=json_res.attempts,
+        ttft_ms=json_res.duration_ms,
+        failover_reason=json_res.failover_reason,
+    )
+    gw_metrics.record_completion(
+        provider=served_target.provider,
+        request_model=payload.model,
+        served_model=served_target.model,
+        status_code=json_res.response.status_code,
+        cache_status=cache_status,
+        mode="json",
+        key_prefix=key_ctx.key_prefix,
+        input_tokens=in_tokens,
+        output_tokens=out_tokens,
+        cost_usd=float(actual_usd),
+        duration_seconds=total_s,
+        overhead_seconds=pre_upstream_s + post_s,
+        ttft_seconds=json_res.duration_ms / 1000.0,
     )
 
     resp_headers: dict[str, str] = {

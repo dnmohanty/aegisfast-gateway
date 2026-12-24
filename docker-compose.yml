@@ -35,6 +35,13 @@ services:
       - "9001:9001"
     profiles: ["full"]
 
+  mock-secondary:
+    build: .
+    command: ["uvicorn", "mock_upstream.server:app", "--host", "0.0.0.0", "--port", "9002"]
+    ports:
+      - "9002:9002"
+    profiles: ["full"]
+
   gateway:
     build: .
     env_file:
@@ -43,6 +50,7 @@ services:
       DATABASE_URL: postgresql://aegis:aegis@postgres:5432/aegisfast
       REDIS_URL: redis://redis:6379/0
       MOCK_UPSTREAM_URL: http://mock-upstream:9001
+      MOCK_SECONDARY_UPSTREAM_URL: http://mock-secondary:9002
     ports:
       - "8000:8000"
     depends_on:
@@ -51,6 +59,29 @@ services:
       redis:
         condition: service_healthy
     profiles: ["full"]
+
+  prometheus:
+    image: prom/prometheus:latest
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    profiles: ["observability", "full"]
+
+  grafana:
+    image: grafana/grafana:latest
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: aegisfast-admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    profiles: ["observability", "full"]
 
 volumes:
   pgdata:
