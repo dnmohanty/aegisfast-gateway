@@ -1,0 +1,11 @@
+{$GATEWAY_DOMAIN:localhost} {
+    handle /grafana* {
+        reverse_proxy grafana:3000
+    }
+
+    handle {
+        reverse_proxy gateway:8000 {
+            flush_interval -1
+        }
+    }
+}

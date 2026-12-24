@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: aegis
+          POSTGRES_PASSWORD: aegis
+          POSTGRES_DB: aegisfast
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U aegis -d aegisfast"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      redis:
+        image: redis:8
+        command: redis-server --appendonly yes
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql://aegis:aegis@127.0.0.1:5432/aegisfast
+      REDIS_URL: redis://127.0.0.1:6379/0
+      ADMIN_MASTER_KEY: ci-test-master-key
+      AUTO_MIGRATE: "true"
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --locked --dev
+      - name: Lint with Ruff
+        run: uv run ruff check app mock_upstream scripts tests
+      - name: Typecheck with Mypy
+        run: uv run mypy app mock_upstream scripts tests
+      - name: Run test suite
+        run: uv run pytest -v
+      - name: Build production Docker image
+        run: docker build -t aegisfast-gateway:ci .

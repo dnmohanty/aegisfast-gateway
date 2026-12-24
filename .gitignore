@@ -5,6 +5,9 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .env
+.env.prod
+deploy/.env.prod
 *.egg-info/
 dist/
 build/
+benchmarks/results/*.json
