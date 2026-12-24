@@ -77,9 +77,7 @@ def _parse_data_payload(data_line: str) -> tuple[bool, int | None, int | None, b
     return has_delta, in_tokens, out_tokens, False
 
 
-async def _run_shielded_cleanup(
-    coro: Coroutine[Any, Any, None], shield_seconds: float
-) -> None:
+async def _run_shielded_cleanup(coro: Coroutine[Any, Any, None], shield_seconds: float) -> None:
     task: asyncio.Task[None] = asyncio.create_task(coro)
     try:
         await asyncio.wait_for(asyncio.shield(task), timeout=shield_seconds)

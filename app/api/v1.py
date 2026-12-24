@@ -4,7 +4,6 @@ import uuid
 from decimal import Decimal
 from typing import Annotated, Any
 
-import httpx
 from fastapi import APIRouter, Depends, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -13,21 +12,17 @@ from app.cache.exact import ExactRequestCache, build_cache_key, is_cacheable_req
 from app.metering.ledger import LedgerEntry, LedgerWriter
 from app.metering.limiter import BudgetManager, RateLimiter
 from app.metering.pricing import (
+    ModelPricing,
     PricingService,
     compute_cost_micros,
     estimate_input_tokens,
     micros_to_usd,
     usd_to_micros,
 )
-from app.routing.adapters import list_catalog_models, resolve_target
+from app.routing.adapters import list_catalog_models, resolve_route_chain
+from app.routing.executor import FailoverExecutor, RouteExecutionError
 from app.schemas.chat import ChatCompletionRequest, VirtualKeyContext
-from app.streaming.proxy import (
-    StreamMetrics,
-    UpstreamHTTPError,
-    UpstreamStreamError,
-    build_sse_response,
-    open_upstream_stream,
-)
+from app.streaming.proxy import StreamMetrics, build_sse_response
 
 router = APIRouter(prefix="/v1", tags=["openai"])
 
@@ -43,20 +38,52 @@ def _extract_passthrough_headers(request: Request) -> dict[str, str]:
     return {k: v for k, v in request.headers.items() if k.lower().startswith("x-mock-")}
 
 
-def _decode_error_body(raw: bytes, status_code: int) -> dict[str, Any]:
-    try:
-        parsed = json.loads(raw.decode("utf-8"))
-        if isinstance(parsed, dict):
-            return parsed
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        pass
+def _decode_error_body(
+    raw: bytes | None, status_code: int, fallback_message: str
+) -> dict[str, Any]:
+    if raw is not None:
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+            if isinstance(parsed, dict):
+                return parsed
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            pass
     return {
         "error": {
-            "message": f"Upstream error ({status_code})",
+            "message": fallback_message,
             "type": "upstream_error",
             "code": str(status_code),
         }
     }
+
+
+def _route_error_response(
+    exc: RouteExecutionError,
+    request_id: str,
+    cache_status: str,
+    rpm_limit: int,
+    remaining_rpm: int,
+) -> JSONResponse:
+    headers: dict[str, str] = {
+        "X-Request-Id": request_id,
+        "X-Gateway-Primary-Provider": exc.primary_provider,
+        "X-Gateway-Provider": exc.last_target.provider,
+        "X-Gateway-Model": exc.last_target.model,
+        "X-Gateway-Attempts": str(exc.attempts),
+        "X-Cache": cache_status,
+        "X-RateLimit-Limit": str(rpm_limit),
+        "X-RateLimit-Remaining": str(remaining_rpm),
+    }
+    if exc.failover_reason:
+        headers["X-Gateway-Failover-Reason"] = exc.failover_reason
+    for hk, hv in exc.headers.items():
+        if hk.lower() == "retry-after":
+            headers["Retry-After"] = hv
+    return JSONResponse(
+        status_code=exc.status_code,
+        headers=headers,
+        content=_decode_error_body(exc.body, exc.status_code, exc.message),
+    )
 
 
 @router.post("/chat/completions", response_model=None)
@@ -67,7 +94,8 @@ async def chat_completions(
 ) -> Response:
     enforce_model_access(key_ctx, payload.model)
     settings = request.app.state.settings
-    adapter, target = resolve_target(payload.model, settings)
+    chain = resolve_route_chain(payload.model, settings)
+    primary_target = chain[0].target
     request_id = request.headers.get("X-Request-Id") or f"req_{uuid.uuid4().hex}"
 
     rate_limiter: RateLimiter = request.app.state.rate_limiter
@@ -109,15 +137,16 @@ async def chat_completions(
                     tenant_id=key_ctx.tenant_id,
                     virtual_key_id=key_ctx.id,
                     requested_model=payload.model,
-                    primary_provider=target.provider,
-                    served_provider=target.provider,
-                    served_model=target.model,
+                    primary_provider=primary_target.provider,
+                    served_provider=primary_target.provider,
+                    served_model=primary_target.model,
                     input_tokens=0,
                     output_tokens=0,
                     cost_usd=Decimal("0.000000"),
                     status_code=status.HTTP_200_OK,
                     ttft_ms=hit_ms,
                     duration_ms=hit_ms,
+                    attempts=1,
                     cache_hit=True,
                 )
             )
@@ -125,8 +154,10 @@ async def chat_completions(
                 status_code=status.HTTP_200_OK,
                 headers={
                     "X-Request-Id": request_id,
-                    "X-Gateway-Provider": target.provider,
-                    "X-Gateway-Model": target.model,
+                    "X-Gateway-Primary-Provider": primary_target.provider,
+                    "X-Gateway-Provider": primary_target.provider,
+                    "X-Gateway-Model": primary_target.model,
+                    "X-Gateway-Attempts": "1",
                     "X-Gateway-TTFT-Ms": f"{hit_ms:.2f}",
                     "X-Cache": "HIT",
                     "X-Cost-Usd": "0.000000",
@@ -137,11 +168,20 @@ async def chat_completions(
             )
 
     pricing_service: PricingService = request.app.state.pricing_service
-    pricing = await pricing_service.get_pricing(target.provider, target.model)
+    pricing_by_target: dict[tuple[str, str], ModelPricing] = {}
     estimated_in = estimate_input_tokens(payload.messages)
     requested_out = payload.max_tokens or int(settings.default_max_output_tokens)
     capped_out = min(requested_out, int(settings.max_reservation_output_tokens))
-    reserve_micros = compute_cost_micros(estimated_in, capped_out, pricing, round_up=True)
+
+    reserve_micros = 0
+    for candidate in chain:
+        t = candidate.target
+        p = await pricing_service.get_pricing(t.provider, t.model)
+        pricing_by_target[(t.provider, t.model)] = p
+        cand_micros = compute_cost_micros(estimated_in, capped_out, p, round_up=True)
+        if cand_micros > reserve_micros:
+            reserve_micros = cand_micros
+
     cap_micros = usd_to_micros(key_ctx.budget_cap_usd)
     initial_spent_micros = usd_to_micros(key_ctx.spent_usd)
 
@@ -173,66 +213,36 @@ async def chat_completions(
             },
         )
 
-    url = adapter.build_url(target.base_url)
-    headers = adapter.build_headers(target.api_key, _extract_passthrough_headers(request))
     raw_payload = payload.model_dump(exclude_none=True)
-    upstream_body = adapter.prepare_payload(raw_payload, target.model, stream=payload.stream)
-    http_client: httpx.AsyncClient = request.app.state.http_client
+    passthrough_headers = _extract_passthrough_headers(request)
+    executor: FailoverExecutor = request.app.state.failover_executor
     shield_seconds = float(settings.cleanup_shield_seconds)
     cache_status = "MISS" if cacheable else "BYPASS"
 
     if payload.stream:
         try:
-            prepared = await open_upstream_stream(
-                http_client=http_client,
-                url=url,
-                headers=headers,
-                body=upstream_body,
-                shield_seconds=shield_seconds,
+            stream_res = await executor.execute_stream(
+                chain=chain,
+                raw_payload=raw_payload,
+                passthrough_headers=passthrough_headers,
             )
-        except UpstreamHTTPError as exc:
+        except RouteExecutionError as exc:
             await budget_manager.reconcile(key_ctx.id, request_id, actual_micros=0)
-            resp_headers = {
-                "X-Request-Id": request_id,
-                "X-Gateway-Provider": target.provider,
-                "X-Gateway-Model": target.model,
-                "X-Cache": cache_status,
-                "X-RateLimit-Limit": str(rpm_res.limit),
-                "X-RateLimit-Remaining": str(remaining_rpm),
-            }
-            for hk, hv in exc.headers.items():
-                if hk.lower() == "retry-after":
-                    resp_headers["Retry-After"] = hv
-            return JSONResponse(
-                status_code=exc.status_code,
-                headers=resp_headers,
-                content=_decode_error_body(exc.body, exc.status_code),
+            return _route_error_response(
+                exc=exc,
+                request_id=request_id,
+                cache_status=cache_status,
+                rpm_limit=rpm_res.limit,
+                remaining_rpm=remaining_rpm,
             )
-        except UpstreamStreamError as exc:
-            await budget_manager.reconcile(key_ctx.id, request_id, actual_micros=0)
-            return JSONResponse(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                headers={
-                    "X-Request-Id": request_id,
-                    "X-Gateway-Provider": target.provider,
-                    "X-Gateway-Model": target.model,
-                    "X-Cache": cache_status,
-                    "X-RateLimit-Limit": str(rpm_res.limit),
-                    "X-RateLimit-Remaining": str(remaining_rpm),
-                },
-                content={
-                    "error": {
-                        "message": str(exc),
-                        "type": "upstream_stream_error",
-                        "request_id": request_id,
-                    }
-                },
-            )
+
+        served_target = stream_res.served_target
+        served_pricing = pricing_by_target[(served_target.provider, served_target.model)]
 
         async def _record_stream(metrics: StreamMetrics) -> None:
             final_in = metrics.input_tokens if metrics.input_tokens > 0 else estimated_in
             final_out = metrics.output_tokens
-            actual_micros = compute_cost_micros(final_in, final_out, pricing, round_up=True)
+            actual_micros = compute_cost_micros(final_in, final_out, served_pricing, round_up=True)
             await budget_manager.reconcile(key_ctx.id, request_id, actual_micros=actual_micros)
             await ledger_writer.write(
                 LedgerEntry(
@@ -240,83 +250,62 @@ async def chat_completions(
                     tenant_id=key_ctx.tenant_id,
                     virtual_key_id=key_ctx.id,
                     requested_model=payload.model,
-                    primary_provider=target.provider,
-                    served_provider=target.provider,
-                    served_model=target.model,
+                    primary_provider=stream_res.primary_provider,
+                    served_provider=served_target.provider,
+                    served_model=served_target.model,
                     input_tokens=final_in,
                     output_tokens=final_out,
                     cost_usd=micros_to_usd(actual_micros),
                     status_code=metrics.status_code,
                     ttft_ms=metrics.ttft_ms,
                     duration_ms=metrics.duration_ms,
+                    attempts=stream_res.attempts,
+                    failover_reason=stream_res.failover_reason,
                     aborted_early=metrics.aborted_early,
                 )
             )
 
         sse_response: StreamingResponse = build_sse_response(
-            prepared=prepared,
+            prepared=stream_res.prepared,
             request=request,
             request_id=request_id,
-            provider=target.provider,
-            model=target.model,
+            provider=served_target.provider,
+            model=served_target.model,
             shield_seconds=shield_seconds,
             on_finish=_record_stream,
         )
+        sse_response.headers["X-Gateway-Primary-Provider"] = stream_res.primary_provider
+        sse_response.headers["X-Gateway-Attempts"] = str(stream_res.attempts)
+        if stream_res.failover_reason:
+            sse_response.headers["X-Gateway-Failover-Reason"] = stream_res.failover_reason
         sse_response.headers["X-Cache"] = cache_status
         sse_response.headers["X-RateLimit-Limit"] = str(rpm_res.limit)
         sse_response.headers["X-RateLimit-Remaining"] = str(remaining_rpm)
         return sse_response
 
-    start_ts = time.perf_counter()
     try:
-        upstream_resp = await http_client.post(url, headers=headers, json=upstream_body)
-    except httpx.HTTPError as exc:
+        json_res = await executor.execute_json(
+            chain=chain,
+            raw_payload=raw_payload,
+            passthrough_headers=passthrough_headers,
+        )
+    except RouteExecutionError as exc:
         await budget_manager.reconcile(key_ctx.id, request_id, actual_micros=0)
-        return JSONResponse(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            headers={
-                "X-Request-Id": request_id,
-                "X-Gateway-Provider": target.provider,
-                "X-Gateway-Model": target.model,
-                "X-Cache": cache_status,
-                "X-RateLimit-Limit": str(rpm_res.limit),
-                "X-RateLimit-Remaining": str(remaining_rpm),
-            },
-            content={
-                "error": {
-                    "message": f"Upstream request failed: {exc}",
-                    "type": "upstream_connection_error",
-                    "request_id": request_id,
-                }
-            },
+        return _route_error_response(
+            exc=exc,
+            request_id=request_id,
+            cache_status=cache_status,
+            rpm_limit=rpm_res.limit,
+            remaining_rpm=remaining_rpm,
         )
 
-    duration_ms = (time.perf_counter() - start_ts) * 1000.0
-    resp_headers = {
-        "X-Request-Id": request_id,
-        "X-Gateway-Provider": target.provider,
-        "X-Gateway-Model": target.model,
-        "X-Gateway-TTFT-Ms": f"{duration_ms:.2f}",
-        "X-Cache": cache_status,
-        "X-RateLimit-Limit": str(rpm_res.limit),
-        "X-RateLimit-Remaining": str(remaining_rpm),
-    }
-    if "retry-after" in upstream_resp.headers:
-        resp_headers["Retry-After"] = upstream_resp.headers["retry-after"]
-
-    if upstream_resp.status_code >= 400:
-        await budget_manager.reconcile(key_ctx.id, request_id, actual_micros=0)
-        return JSONResponse(
-            status_code=upstream_resp.status_code,
-            headers=resp_headers,
-            content=_decode_error_body(upstream_resp.content, upstream_resp.status_code),
-        )
-
-    body = upstream_resp.json()
+    served_target = json_res.served_target
+    served_pricing = pricing_by_target[(served_target.provider, served_target.model)]
+    body = json_res.response.json()
     usage = body.get("usage") if isinstance(body, dict) else None
     in_tokens = int(usage.get("prompt_tokens", 0)) if isinstance(usage, dict) else estimated_in
     out_tokens = int(usage.get("completion_tokens", 0)) if isinstance(usage, dict) else 0
-    actual_micros = compute_cost_micros(in_tokens, out_tokens, pricing, round_up=True)
+    actual_micros = compute_cost_micros(in_tokens, out_tokens, served_pricing, round_up=True)
     actual_usd = micros_to_usd(actual_micros)
 
     await budget_manager.reconcile(key_ctx.id, request_id, actual_micros=actual_micros)
@@ -329,16 +318,36 @@ async def chat_completions(
             tenant_id=key_ctx.tenant_id,
             virtual_key_id=key_ctx.id,
             requested_model=payload.model,
-            primary_provider=target.provider,
-            served_provider=target.provider,
-            served_model=target.model,
+            primary_provider=json_res.primary_provider,
+            served_provider=served_target.provider,
+            served_model=served_target.model,
             input_tokens=in_tokens,
             output_tokens=out_tokens,
             cost_usd=actual_usd,
-            status_code=upstream_resp.status_code,
-            ttft_ms=duration_ms,
-            duration_ms=duration_ms,
+            status_code=json_res.response.status_code,
+            ttft_ms=json_res.duration_ms,
+            duration_ms=json_res.duration_ms,
+            attempts=json_res.attempts,
+            failover_reason=json_res.failover_reason,
         )
     )
-    resp_headers["X-Cost-Usd"] = str(actual_usd)
-    return JSONResponse(status_code=upstream_resp.status_code, headers=resp_headers, content=body)
+
+    resp_headers: dict[str, str] = {
+        "X-Request-Id": request_id,
+        "X-Gateway-Primary-Provider": json_res.primary_provider,
+        "X-Gateway-Provider": served_target.provider,
+        "X-Gateway-Model": served_target.model,
+        "X-Gateway-Attempts": str(json_res.attempts),
+        "X-Gateway-TTFT-Ms": f"{json_res.duration_ms:.2f}",
+        "X-Cache": cache_status,
+        "X-Cost-Usd": str(actual_usd),
+        "X-RateLimit-Limit": str(rpm_res.limit),
+        "X-RateLimit-Remaining": str(remaining_rpm),
+    }
+    if json_res.failover_reason:
+        resp_headers["X-Gateway-Failover-Reason"] = json_res.failover_reason
+    return JSONResponse(
+        status_code=json_res.response.status_code,
+        headers=resp_headers,
+        content=body,
+    )

@@ -25,9 +25,7 @@ class ProviderAdapter(ABC):
     def build_url(self, base_url: str) -> str:
         return f"{base_url.rstrip('/')}/chat/completions"
 
-    def build_headers(
-        self, api_key: str, passthrough_headers: dict[str, str]
-    ) -> dict[str, str]:
+    def build_headers(self, api_key: str, passthrough_headers: dict[str, str]) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -40,12 +38,16 @@ class ProviderAdapter(ABC):
         raise NotImplementedError
 
 
+@dataclass(frozen=True)
+class RouteCandidate:
+    adapter: ProviderAdapter
+    target: ProviderTarget
+
+
 class MockAdapter(ProviderAdapter):
     name = "mock"
 
-    def build_headers(
-        self, api_key: str, passthrough_headers: dict[str, str]
-    ) -> dict[str, str]:
+    def build_headers(self, api_key: str, passthrough_headers: dict[str, str]) -> dict[str, str]:
         headers = super().build_headers(api_key, passthrough_headers)
         for key, value in passthrough_headers.items():
             if key.lower().startswith("x-mock-"):
@@ -95,19 +97,41 @@ _GROQ_ADAPTER = GroqAdapter()
 _GEMINI_ADAPTER = GeminiAdapter()
 
 
-def resolve_target(
-    requested_model: str, settings: Settings
-) -> tuple[ProviderAdapter, ProviderTarget]:
+def resolve_route_chain(requested_model: str, settings: Settings) -> list[RouteCandidate]:
     if requested_model in {"mock-fast", "mock-chaos"}:
-        return (
-            _MOCK_ADAPTER,
-            ProviderTarget(
-                provider="mock",
-                model=requested_model,
-                base_url=f"{settings.mock_upstream_url.rstrip('/')}/v1",
-                api_key="mock-local-key",
+        return [
+            RouteCandidate(
+                adapter=_MOCK_ADAPTER,
+                target=ProviderTarget(
+                    provider="mock",
+                    model=requested_model,
+                    base_url=f"{settings.mock_upstream_url.rstrip('/')}/v1",
+                    api_key="mock-local-key",
+                ),
+            )
+        ]
+
+    if requested_model == "chaos-chat":
+        return [
+            RouteCandidate(
+                adapter=_MOCK_ADAPTER,
+                target=ProviderTarget(
+                    provider="mock-primary",
+                    model="mock-fast",
+                    base_url=f"{settings.mock_upstream_url.rstrip('/')}/v1",
+                    api_key="mock-primary-key",
+                ),
             ),
-        )
+            RouteCandidate(
+                adapter=_MOCK_ADAPTER,
+                target=ProviderTarget(
+                    provider="mock-secondary",
+                    model="mock-fast",
+                    base_url=f"{settings.mock_secondary_upstream_url.rstrip('/')}/v1",
+                    api_key="mock-secondary-key",
+                ),
+            ),
+        ]
 
     if requested_model in {"groq-fast", "openai/gpt-oss-20b"}:
         if not settings.groq_api_key:
@@ -115,15 +139,17 @@ def resolve_target(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Groq API key is not configured",
             )
-        return (
-            _GROQ_ADAPTER,
-            ProviderTarget(
-                provider="groq",
-                model="openai/gpt-oss-20b",
-                base_url=settings.groq_base_url,
-                api_key=settings.groq_api_key,
-            ),
-        )
+        return [
+            RouteCandidate(
+                adapter=_GROQ_ADAPTER,
+                target=ProviderTarget(
+                    provider="groq",
+                    model="openai/gpt-oss-20b",
+                    base_url=settings.groq_base_url,
+                    api_key=settings.groq_api_key,
+                ),
+            )
+        ]
 
     if requested_model in {"groq-large", "openai/gpt-oss-120b"}:
         if not settings.groq_api_key:
@@ -131,15 +157,17 @@ def resolve_target(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Groq API key is not configured",
             )
-        return (
-            _GROQ_ADAPTER,
-            ProviderTarget(
-                provider="groq",
-                model="openai/gpt-oss-120b",
-                base_url=settings.groq_base_url,
-                api_key=settings.groq_api_key,
-            ),
-        )
+        return [
+            RouteCandidate(
+                adapter=_GROQ_ADAPTER,
+                target=ProviderTarget(
+                    provider="groq",
+                    model="openai/gpt-oss-120b",
+                    base_url=settings.groq_base_url,
+                    api_key=settings.groq_api_key,
+                ),
+            )
+        ]
 
     if requested_model in {"gemini-flash", "gemini-3.8-flash"}:
         if not settings.gemini_api_key:
@@ -147,46 +175,57 @@ def resolve_target(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Gemini API key is not configured",
             )
-        return (
-            _GEMINI_ADAPTER,
-            ProviderTarget(
-                provider="gemini",
-                model="gemini-3.8-flash",
-                base_url=settings.gemini_base_url,
-                api_key=settings.gemini_api_key,
-            ),
-        )
-
-    if requested_model == "fast-chat":
-        if settings.groq_api_key:
-            return (
-                _GROQ_ADAPTER,
-                ProviderTarget(
-                    provider="groq",
-                    model="openai/gpt-oss-20b",
-                    base_url=settings.groq_base_url,
-                    api_key=settings.groq_api_key,
-                ),
-            )
-        if settings.gemini_api_key:
-            return (
-                _GEMINI_ADAPTER,
-                ProviderTarget(
+        return [
+            RouteCandidate(
+                adapter=_GEMINI_ADAPTER,
+                target=ProviderTarget(
                     provider="gemini",
                     model="gemini-3.8-flash",
                     base_url=settings.gemini_base_url,
                     api_key=settings.gemini_api_key,
                 ),
             )
-        return (
-            _MOCK_ADAPTER,
-            ProviderTarget(
-                provider="mock",
-                model="mock-fast",
-                base_url=f"{settings.mock_upstream_url.rstrip('/')}/v1",
-                api_key="mock-local-key",
-            ),
-        )
+        ]
+
+    if requested_model == "fast-chat":
+        chain: list[RouteCandidate] = []
+        if settings.groq_api_key:
+            chain.append(
+                RouteCandidate(
+                    adapter=_GROQ_ADAPTER,
+                    target=ProviderTarget(
+                        provider="groq",
+                        model="openai/gpt-oss-20b",
+                        base_url=settings.groq_base_url,
+                        api_key=settings.groq_api_key,
+                    ),
+                )
+            )
+        if settings.gemini_api_key:
+            chain.append(
+                RouteCandidate(
+                    adapter=_GEMINI_ADAPTER,
+                    target=ProviderTarget(
+                        provider="gemini",
+                        model="gemini-3.8-flash",
+                        base_url=settings.gemini_base_url,
+                        api_key=settings.gemini_api_key,
+                    ),
+                )
+            )
+        if chain:
+            return chain
+        return [
+            RouteCandidate(
+                adapter=_MOCK_ADAPTER,
+                target=ProviderTarget(
+                    provider="mock",
+                    model="mock-fast",
+                    base_url=f"{settings.mock_upstream_url.rstrip('/')}/v1",
+                    api_key="mock-local-key",
+                ),
+            )
+        ]
 
     raise HTTPException(
         status_code=status.HTTP_400_BAD_REQUEST,
@@ -194,10 +233,18 @@ def resolve_target(
     )
 
 
+def resolve_target(
+    requested_model: str, settings: Settings
+) -> tuple[ProviderAdapter, ProviderTarget]:
+    first = resolve_route_chain(requested_model, settings)[0]
+    return first.adapter, first.target
+
+
 def list_catalog_models(allowed_models: list[str]) -> list[dict[str, Any]]:
     now = int(time.time())
     catalog = [
         ("fast-chat", "aegisfast-alias"),
+        ("chaos-chat", "aegisfast-alias"),
         ("mock-fast", "mock"),
         ("mock-chaos", "mock"),
         ("groq-fast", "groq"),

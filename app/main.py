@@ -15,6 +15,8 @@ from app.metering.ledger import LedgerWriter
 from app.metering.limiter import BudgetManager, RateLimiter
 from app.metering.pricing import PricingService
 from app.redis_client import create_redis_client
+from app.routing.circuit_breaker import RedisCircuitBreaker
+from app.routing.executor import FailoverExecutor
 
 
 async def _maintenance_loop(
@@ -58,6 +60,12 @@ def create_app(
             app.state.redis, ttl_seconds=cfg.exact_cache_ttl_seconds
         )
         app.state.ledger_writer = LedgerWriter(app.state.db_pool)
+        app.state.circuit_breaker = RedisCircuitBreaker(
+            redis=app.state.redis,
+            failure_threshold=cfg.circuit_failure_threshold,
+            window_seconds=cfg.circuit_window_seconds,
+            cooldown_seconds=cfg.circuit_cooldown_seconds,
+        )
 
         owns_client = http_client is None
         if http_client is not None:
@@ -74,6 +82,12 @@ def create_app(
                 pool=5.0,
             )
             app.state.http_client = httpx.AsyncClient(limits=limits, timeout=timeout)
+
+        app.state.failover_executor = FailoverExecutor(
+            http_client=app.state.http_client,
+            circuit_breaker=app.state.circuit_breaker,
+            settings=cfg,
+        )
 
         stop_event = asyncio.Event()
         maintenance_task = asyncio.create_task(

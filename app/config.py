@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     auto_migrate: bool = True
     migrations_dir: Path = Path("migrations")
     mock_upstream_url: str = "http://localhost:9001"
+    mock_secondary_upstream_url: str = "http://localhost:9002"
     groq_api_key: str = ""
     groq_base_url: str = "https://api.groq.com/openai/v1"
     gemini_api_key: str = ""
@@ -32,6 +33,13 @@ class Settings(BaseSettings):
     lease_reaper_interval_seconds: float = 5.0
     exact_cache_ttl_seconds: int = 300
     pricing_cache_ttl_seconds: int = 60
+    request_deadline_seconds: float = 30.0
+    retry_max_attempts_per_target: int = 2
+    retry_base_delay_ms: int = 50
+    retry_max_delay_ms: int = 500
+    circuit_failure_threshold: int = 5
+    circuit_window_seconds: int = 30
+    circuit_cooldown_seconds: float = 15.0
 
 
 @lru_cache

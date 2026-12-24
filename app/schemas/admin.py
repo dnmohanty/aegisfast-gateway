@@ -50,3 +50,12 @@ class VirtualKeyUpdate(BaseModel):
     budget_cap_usd: Decimal | None = Field(
         default=None, ge=Decimal("0"), max_digits=14, decimal_places=6
     )
+
+
+class CircuitStateResponse(BaseModel):
+    provider: str
+    model: str
+    state: str
+    consecutive_failures: int
+    window_failures: int
+    opened_at_ms: int

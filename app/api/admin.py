@@ -5,7 +5,9 @@ import asyncpg
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 
 from app.auth.keys import generate_virtual_key, verify_master_key
+from app.routing.circuit_breaker import RedisCircuitBreaker
 from app.schemas.admin import (
+    CircuitStateResponse,
     TenantCreate,
     TenantResponse,
     VirtualKeyCreate,
@@ -70,9 +72,7 @@ async def create_tenant(payload: TenantCreate, request: Request) -> TenantRespon
 @router.get("/tenants", response_model=list[TenantResponse])
 async def list_tenants(request: Request) -> list[TenantResponse]:
     async with request.app.state.db_pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT id, name, created_at FROM tenants ORDER BY created_at DESC"
-        )
+        rows = await conn.fetch("SELECT id, name, created_at FROM tenants ORDER BY created_at DESC")
     return [TenantResponse(id=r["id"], name=r["name"], created_at=r["created_at"]) for r in rows]
 
 
@@ -211,3 +211,27 @@ async def revoke_virtual_key(key_id: UUID, request: Request) -> VirtualKeyRespon
 
     await request.app.state.redis.delete(f"auth:key:{row['key_hash']}")
     return _row_to_key(row)
+
+
+@router.get("/circuits", response_model=list[CircuitStateResponse])
+async def list_circuits(request: Request) -> list[CircuitStateResponse]:
+    cb: RedisCircuitBreaker = request.app.state.circuit_breaker
+    snapshots = await cb.list_snapshots()
+    return [
+        CircuitStateResponse(
+            provider=s.provider,
+            model=s.model,
+            state=s.state,
+            consecutive_failures=s.consecutive_failures,
+            window_failures=s.window_failures,
+            opened_at_ms=s.opened_at_ms,
+        )
+        for s in snapshots
+    ]
+
+
+@router.post("/circuits/reset")
+async def reset_circuits(request: Request) -> dict[str, int]:
+    cb: RedisCircuitBreaker = request.app.state.circuit_breaker
+    cleared = await cb.reset_all()
+    return {"cleared": cleared}

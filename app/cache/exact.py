@@ -8,9 +8,7 @@ from redis.asyncio import Redis
 from app.schemas.chat import ChatCompletionRequest
 
 
-def is_cacheable_request(
-    payload: ChatCompletionRequest, cache_header: str | None
-) -> bool:
+def is_cacheable_request(payload: ChatCompletionRequest, cache_header: str | None) -> bool:
     if payload.stream:
         return False
     directive = (cache_header or "").strip().lower()
@@ -23,8 +21,7 @@ def is_cacheable_request(
 
 def build_cache_key(tenant_id: UUID, payload: ChatCompletionRequest) -> str:
     canonical_messages = [
-        {"role": msg.role.strip().lower(), "content": msg.content}
-        for msg in payload.messages
+        {"role": msg.role.strip().lower(), "content": msg.content} for msg in payload.messages
     ]
     fingerprint = {
         "tenant_id": str(tenant_id),
