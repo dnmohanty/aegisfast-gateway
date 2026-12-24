@@ -1,0 +1,40 @@
+services:
+  - type: keyvalue
+    name: aegisfast-redis
+    plan: free
+    region: singapore
+    ipAllowList: []
+    maxmemoryPolicy: volatile-lru
+
+  - type: web
+    name: aegisfast-gateway
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./deploy/Dockerfile.render
+    dockerContext: .
+    healthCheckPath: /readyz
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: AUTO_MIGRATE
+        value: "true"
+      - key: START_EMBEDDED_MOCKS
+        value: "true"
+      - key: MOCK_UPSTREAM_URL
+        value: http://127.0.0.1:9001
+      - key: MOCK_SECONDARY_UPSTREAM_URL
+        value: http://127.0.0.1:9002
+      - key: ADMIN_MASTER_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: aegisfast-redis
+          property: connectionString
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
